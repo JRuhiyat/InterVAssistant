@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+# 1) Filename checks ONLY (never match dist/exe inside file contents)
+staged_files=$(git diff --cached --name-only --diff-filter=ACM)
+if [ -n "$staged_files" ]; then
+    echo "$staged_files" | while IFS= read -r file; do
+        [ -z "$file" ] && continue
+        base=$(basename "$file")
+        case "$base" in
+            .env.example)
+                ;;
+            .env|.env.*)
+                echo "[pre-commit] BLOCKED secret file: $file (rule: .env*)" >&2
+                exit 1
+                ;;
+            config.json|settings.json|profiles.json|models_cache.json)
+                echo "[pre-commit] BLOCKED runtime config file: $file (rule: local config JSON)" >&2
+                exit 1
+                ;;
+            *.exe|*.dmg|*.pkg)
+                echo "[pre-commit] BLOCKED build artifact: $file (rule: binary installer/exe)" >&2
+                exit 1
+                ;;
+        esac
+        case "$file" in
+            history/*|*/history/*)
+                echo "[pre-commit] BLOCKED history artifact: $file (rule: history/)" >&2
+                exit 1
+                ;;
+            build/*|*/build/*|dist/*|*/dist/*|release_stage/*|*/release_stage/*)
+                echo "[pre-commit] BLOCKED build output: $file (rule: build/dist/release_stage)" >&2
+                exit 1
+                ;;
+            *.app/*|*.app)
+                echo "[pre-commit] BLOCKED macOS bundle: $file (rule: *.app/)" >&2
+                exit 1
+                ;;
+        esac
+    done || exit 1
+fi
+
+# 2) Content checks ONLY on added lines (exclude .env.example)
+added_lines=$(git diff --cached -U0 -- ':!.env.example' | grep '^+' | grep -v '^+++' || true)
+if [ -n "$added_lines" ]; then
+    if printf '%s\n' "$added_lines" | grep -Eq 'gsk_[A-Za-z0-9_-]{16,}'; then
+        echo "[pre-commit] BLOCKED potential secret in staged diff (rule: Groq key gsk_*)" >&2
+        exit 1
+    fi
+    if printf '%s\n' "$added_lines" | grep -Eq 'AIza[A-Za-z0-9_-]{20,}'; then
+        echo "[pre-commit] BLOCKED potential secret in staged diff (rule: Google/Gemini key AIza*)" >&2
+        exit 1
+    fi
+    if printf '%s\n' "$added_lines" | grep -Eq 'sk-[A-Za-z0-9_-]{16,}'; then
+        echo "[pre-commit] BLOCKED potential secret in staged diff (rule: API key sk-*)" >&2
+        exit 1
+    fi
+    if printf '%s\n' "$added_lines" | grep -Eq "api_key[[:space:]]*=[[:space:]]*[\"'][A-Za-z0-9_-]{16,}[\"']"; then
+        echo "[pre-commit] BLOCKED potential secret in staged diff (rule: hardcoded api_key=...)" >&2
+        exit 1
+    fi
+fi
+
+exit 0

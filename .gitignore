@@ -1,0 +1,33 @@
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+ENV/
+*.tmp
+
+# PyInstaller outputs & staging
+build/
+dist/
+release_stage/
+*.exe
+*.app/
+*.dmg
+*.pkg
+
+# Secrets & runtime artifacts
+.env
+.env.*
+!.env.example
+config.json
+settings.json
+profiles.json
+models_cache.json
+history/
+*.log
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
