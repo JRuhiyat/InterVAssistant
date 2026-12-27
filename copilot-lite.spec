@@ -14,6 +14,8 @@ from PyInstaller.utils.hooks import collect_all
 
 APP_NAME = "copilot-lite"
 ONEFILE = os.environ.get("ONEFILE", "0").strip() == "1"
+# On macOS, always wrap COLLECT inside BUNDLE (never pass a --onefile EXE directly).
+USE_ONEFILE = ONEFILE and sys.platform != "darwin"
 
 datas = []
 binaries = []
@@ -21,6 +23,10 @@ hiddenimports = [
     "dotenv",
     "websocket",
     "requests",
+    "PyQt6.QtCore",
+    "PyQt6.QtGui",
+    "PyQt6.QtWidgets",
+    "PyQt6.QtNetwork",
 ]
 
 # Bundle read-only default prompt templates (never bundle .env or config.json).
@@ -28,8 +34,8 @@ profiles_dir = Path("profiles")
 if profiles_dir.is_dir():
     datas.append((str(profiles_dir), "profiles"))
 
-# Collect PyQt6, mss, and Pillow cleanly.
-for pkg in ("PyQt6", "mss", "PIL"):
+# Collect mss and Pillow cleanly; rely on PyInstaller's targeted PyQt6 hooks.
+for pkg in ("mss", "PIL"):
     pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
     datas += pkg_datas
     binaries += pkg_binaries
@@ -53,6 +59,38 @@ else:
         "pynput.mouse._xorg",
     ]
 
+excludes = [
+    "PyQt6.Qt3DCore",
+    "PyQt6.Qt3DRender",
+    "PyQt6.Qt3DInput",
+    "PyQt6.Qt3DLogic",
+    "PyQt6.Qt3DAnimation",
+    "PyQt6.Qt3DExtras",
+    "PyQt6.QtQml",
+    "PyQt6.QtQuick",
+    "PyQt6.QtQuick3D",
+    "PyQt6.QtWebSockets",
+    "PyQt6.QtWebChannel",
+    "PyQt6.QtBluetooth",
+    "PyQt6.QtNfc",
+    "PyQt6.QtPositioning",
+    "PyQt6.QtSensors",
+    "PyQt6.QtSerialPort",
+    "PyQt6.QtSpatialAudio",
+    "PyQt6.QtSql",
+    "PyQt6.QtTest",
+    "PyQt6.QtXml",
+    "PyQt6.QtDesigner",
+    "PyQt6.QtHelp",
+    "PyQt6.QtMultimedia",
+    "PyQt6.QtMultimediaWidgets",
+    "PyQt6.QtOpenGL",
+    "PyQt6.QtOpenGLWidgets",
+    "PyQt6.QtPrintSupport",
+    "PyQt6.QtSvg",
+    "PyQt6.QtSvgWidgets",
+]
+
 a = Analysis(
     ["main.py"],
     pathex=["."],
@@ -62,13 +100,13 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=excludes,
     noarchive=False,
 )
 
 pyz = PYZ(a.pure)
 
-if ONEFILE:
+if USE_ONEFILE:
     exe = EXE(
         pyz,
         a.scripts,
@@ -84,24 +122,6 @@ if ONEFILE:
         disable_windowed_traceback=False,
         argv_emulation=False,
     )
-    if sys.platform == "darwin":
-        app = BUNDLE(
-            exe,
-            name=f"{APP_NAME}.app",
-            icon=None,
-            bundle_identifier="com.copilotlite.app",
-            info_plist={
-                "CFBundleDisplayName": APP_NAME,
-                "CFBundleShortVersionString": "1.0.0",
-                "NSHighResolutionCapable": True,
-                "NSMicrophoneUsageDescription": (
-                    "copilot-lite captures audio for live speech-to-text transcription."
-                ),
-                "NSScreenCaptureUsageDescription": (
-                    "copilot-lite captures screen regions on demand for vision Q&A."
-                ),
-            },
-        )
 else:
     exe = EXE(
         pyz,
@@ -129,18 +149,13 @@ else:
     if sys.platform == "darwin":
         app = BUNDLE(
             coll,
-            name=f"{APP_NAME}.app",
+            name="copilot-lite.app",
             icon=None,
-            bundle_identifier="com.copilotlite.app",
+            bundle_identifier="com.jruhiyat.intervassistant",
             info_plist={
-                "CFBundleDisplayName": APP_NAME,
-                "CFBundleShortVersionString": "1.0.0",
-                "NSHighResolutionCapable": True,
-                "NSMicrophoneUsageDescription": (
-                    "copilot-lite captures audio for live speech-to-text transcription."
-                ),
-                "NSScreenCaptureUsageDescription": (
-                    "copilot-lite captures screen regions on demand for vision Q&A."
-                ),
+                "CFBundleShortVersionString": "0.1.0",
+                "NSMicrophoneUsageDescription": "Audio input for interview practice.",
+                "NSScreenCaptureUsageDescription": "Screen capture for snap-to-answer.",
+                "LSUIElement": False,
             },
         )
