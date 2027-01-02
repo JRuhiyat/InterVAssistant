@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+import requests
+
+from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,6 +23,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -31,7 +36,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from backend.api_client import APIClientError, AuthRequiredError, InterVAssistantClient
 from backend.audio_listener import test_stt_connection
+from backend.browser_auth import BrowserAuthSession
 from backend.config_manager import (
     DEFAULT_FONT_SIZE,
     DEFAULT_HOTKEYS,
@@ -56,6 +63,24 @@ from backend.config_manager import (
 )
 from backend.hotkey_manager import format_hotkey_display, normalize_hotkey
 from backend.llm_client import LLMClientError, fetch_models, test_provider_connection
+from backend.token_store import (
+    ACCOUNT_EMAIL_KEY,
+    API_BASE_URL_KEY,
+    AUTH_BASE_URL_KEY,
+    DEFAULT_WEB_APP_URL,
+    LOGIN_URL_KEY,
+    UPGRADE_URL_KEY,
+    WEB_APP_URL_KEY,
+    TokenStore,
+    get_auth_pref,
+    set_auth_mode,
+    set_auth_pref,
+)
+from ui.quota_modal import (
+    MANAGED_API_BASE_URL,
+    compute_quota_counts,
+    parse_me_profile,
+)
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
@@ -144,14 +169,124 @@ class ConnectionTestWorker(QThread):
         self.result_ready.emit(bool(ok), str(message))
 
 
+class EntitlementsWorker(QThread):
+    """Background worker fetching GET /v1/me and GET /v1/me/entitlements."""
+
+    loaded = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+    auth_expired = pyqtSignal(str)
+
+    def __init__(
+        self,
+        api_client: InterVAssistantClient,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._api_client = api_client
+
+    def run(self) -> None:
+        token_store = self._api_client.token_store
+        jwt = token_store.get_jwt()
+        if not jwt and token_store.get_session_token():
+            jwt = self._api_client.refresh_token()
+        if not jwt:
+            self.auth_expired.emit("Session expired — please sign in again")
+            return
+
+        me_info = {"email": "", "name": ""}
+        me_url = f"{self._api_client.api_base_url}/v1/me"
+        try:
+            with requests.get(
+                me_url,
+                headers={
+                    "Authorization": f"Bearer {jwt}",
+                    "Accept": "application/json",
+                },
+                timeout=10,
+            ) as resp:
+                if resp.status_code == 401:
+                    refreshed = self._api_client.refresh_token(failed_jwt=jwt)
+                    if not refreshed:
+                        token_store.clear_jwt()
+                        self.auth_expired.emit("Session expired — please sign in again")
+                        return
+                    with requests.get(
+                        me_url,
+                        headers={
+                            "Authorization": f"Bearer {refreshed}",
+                            "Accept": "application/json",
+                        },
+                        timeout=10,
+                    ) as retry_resp:
+                        if retry_resp.status_code == 401:
+                            token_store.clear_jwt()
+                            self.auth_expired.emit("Session expired — please sign in again")
+                            return
+                        if retry_resp.status_code == 200:
+                            try:
+                                me_info = parse_me_profile(retry_resp.json())
+                            except ValueError:
+                                pass
+                elif resp.status_code == 200:
+                    try:
+                        me_info = parse_me_profile(resp.json())
+                    except ValueError:
+                        pass
+        except requests.exceptions.RequestException:
+            # Proceed to /v1/me/entitlements so transient /v1/me issues don't hide quota.
+            pass
+
+        try:
+            data = dict(self._api_client.fetch_entitlements())
+        except AuthRequiredError:
+            self.auth_expired.emit("Session expired — please sign in again")
+            return
+        except APIClientError as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:
+            self.failed.emit(f"Unexpected error: {exc}")
+            return
+
+        if me_info.get("email"):
+            data["email"] = me_info["email"]
+        if me_info.get("name"):
+            data["name"] = me_info["name"]
+        self.loaded.emit(data)
+
+
 class SettingsDialog(QDialog):
-    """Three-tab dark settings dialog persisting to %APPDATA%\\copilot-lite\\."""
+    """Multi-tab dark settings dialog persisting to %APPDATA%\\copilot-lite\\."""
 
     settings_saved = pyqtSignal(dict)
+    auth_changed = pyqtSignal()
+    entitlements_updated = pyqtSignal(dict)
 
-    def __init__(self, base_dir: Path, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        base_dir: Path,
+        parent: QWidget | None = None,
+        token_store: TokenStore | None = None,
+        api_client: InterVAssistantClient | None = None,
+        initial_tab: int = 0,
+        open_account_panel: bool = False,
+    ) -> None:
         super().__init__(parent)
         self._base_dir = base_dir
+        self._token_store = token_store or TokenStore()
+        self._api_client = api_client or InterVAssistantClient(
+            token_store=self._token_store,
+            parent=self,
+        )
+        self._initial_tab = int(initial_tab)
+        self._open_account_panel = bool(open_account_panel)
+        self._browser_auth: BrowserAuthSession | None = None
+        self._entitlements_worker: EntitlementsWorker | None = None
+        self._entitlements_cache: dict[str, Any] = {}
+        self._upgrade_url: str = get_auth_pref(
+            UPGRADE_URL_KEY,
+            f"{get_auth_pref(WEB_APP_URL_KEY, DEFAULT_WEB_APP_URL).rstrip('/')}/dashboard",
+        )
         self._settings = load_settings(repo_config_path=base_dir / "config.json")
         self._secrets = load_secrets()
         self._models_cache = load_models_cache()
@@ -204,6 +339,18 @@ class SettingsDialog(QDialog):
         self._tabs.addTab(self._build_profiles_tab(), "Profiles")
         self._tabs.addTab(self._build_shortcuts_tab(), "Shortcuts")
         self._tabs.addTab(self._build_general_tab(), "General")
+        self._account_tab_index = 0
+        self._tabs.currentChanged.connect(self._on_tab_changed)
+        if self._open_account_panel:
+            self.show_account_panel()
+        elif 0 <= self._initial_tab < self._tabs.count():
+            self._tabs.setCurrentIndex(self._initial_tab)
+        if (
+            self._tabs.currentIndex() == 0
+            and self._selected_auth_mode() == "pro"
+            and self._is_signed_in()
+        ):
+            self._fetch_entitlements()
         root.addWidget(self._tabs, stretch=1)
 
         # Inline validation error label
@@ -240,25 +387,71 @@ class SettingsDialog(QDialog):
 
         root.addLayout(btn_row)
 
+    def show_account_panel(self) -> None:
+        """Switch to the Providers tab and reveal the Pro Account & Quota panel."""
+        self._tabs.setCurrentIndex(0)
+        idx = self._mode_combo.findData("pro")
+        if idx >= 0:
+            self._mode_combo.setCurrentIndex(idx)
+        self._providers_stack.setCurrentIndex(1)
+        self._refresh_membership_card()
+        if self._is_signed_in():
+            self._fetch_entitlements()
+
+    def _selected_auth_mode(self) -> str:
+        return str(self._mode_combo.currentData() or "byok").strip().lower()
+
+    def _on_mode_selector_changed(self, _index: int) -> None:
+        is_pro = self._selected_auth_mode() == "pro"
+        self._providers_stack.setCurrentIndex(1 if is_pro else 0)
+        self._refresh_membership_card()
+        if is_pro and self._is_signed_in():
+            self._fetch_entitlements()
+
     def _build_providers_tab(self) -> QWidget:
         tab = QWidget(self)
-        form = QFormLayout(tab)
-        form.setContentsMargins(10, 12, 10, 10)
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(10, 10, 10, 8)
+        outer.setSpacing(8)
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(8)
+        mode_label = QLabel("Mode:", tab)
+        mode_label.setStyleSheet("font-weight: 600;")
+        mode_row.addWidget(mode_label)
+
+        self._mode_combo = QComboBox(tab)
+        self._mode_combo.addItem("BYOK (Local Keys)", "byok")
+        self._mode_combo.addItem("Pro Account (Managed)", "pro")
+        current_mode = self._token_store.get_mode()
+        idx = self._mode_combo.findData(current_mode)
+        self._mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._mode_combo.currentIndexChanged.connect(self._on_mode_selector_changed)
+        mode_row.addWidget(self._mode_combo, stretch=1)
+        outer.addLayout(mode_row)
+
+        self._providers_stack = QStackedWidget(tab)
+
+        # Page 0: Existing BYOK provider profiles & raw API key inputs
+        byok_page = QWidget(self._providers_stack)
+        form = QFormLayout(byok_page)
+        form.setContentsMargins(0, 4, 0, 0)
         form.setSpacing(8)
 
-        self._prov_profile_combo = QComboBox(tab)
+        self._prov_profile_combo = QComboBox(byok_page)
         self._prov_profile_combo.currentTextChanged.connect(self._on_prov_profile_selected)
         form.addRow("Profile:", self._prov_profile_combo)
 
-        self._prov_name_edit = QLineEdit(tab)
+        self._prov_name_edit = QLineEdit(byok_page)
         self._prov_name_edit.setPlaceholderText("e.g. Groq Fast")
         form.addRow("Profile name:", self._prov_name_edit)
 
-        self._prov_url_edit = QLineEdit(tab)
+        self._prov_url_edit = QLineEdit(byok_page)
         self._prov_url_edit.setPlaceholderText("https://.../v1/chat/completions")
         form.addRow("Base URL:", self._prov_url_edit)
 
-        model_row = QWidget(tab)
+        model_row = QWidget(byok_page)
         model_layout = QHBoxLayout(model_row)
         model_layout.setContentsMargins(0, 0, 0, 0)
         model_layout.setSpacing(6)
@@ -278,7 +471,7 @@ class SettingsDialog(QDialog):
         model_layout.addWidget(self._prov_load_btn)
         form.addRow("Model:", model_row)
 
-        vision_col = QWidget(tab)
+        vision_col = QWidget(byok_page)
         vis_layout = QVBoxLayout(vision_col)
         vis_layout.setContentsMargins(0, 0, 0, 0)
         vis_layout.setSpacing(2)
@@ -303,32 +496,32 @@ class SettingsDialog(QDialog):
         key_row, self._prov_key_edit, _ = _build_secret_row(
             initial_value="",
             placeholder="Stored safely in .env (optional for local Ollama)",
-            parent=tab,
+            parent=byok_page,
         )
         form.addRow("API Key:", key_row)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        new_btn = QPushButton("New", tab)
+        new_btn = QPushButton("New", byok_page)
         new_btn.setObjectName("toggleBtn")
         new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         new_btn.clicked.connect(self._on_new_prov_profile)
         btn_row.addWidget(new_btn)
 
-        save_btn = QPushButton("Save Profile", tab)
+        save_btn = QPushButton("Save Profile", byok_page)
         save_btn.setObjectName("toggleBtn")
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.clicked.connect(self._on_save_prov_profile)
         btn_row.addWidget(save_btn)
 
-        self._prov_test_btn = QPushButton("Test Connection", tab)
+        self._prov_test_btn = QPushButton("Test Connection", byok_page)
         self._prov_test_btn.setObjectName("toggleBtn")
         self._prov_test_btn.setToolTip("Test connectivity and API key using current fields")
         self._prov_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._prov_test_btn.clicked.connect(self._on_test_llm_connection)
         btn_row.addWidget(self._prov_test_btn)
 
-        self._prov_delete_btn = QPushButton("Delete", tab)
+        self._prov_delete_btn = QPushButton("Delete", byok_page)
         self._prov_delete_btn.setObjectName("deleteProfileBtn")
         self._prov_delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._prov_delete_btn.clicked.connect(self._on_delete_prov_profile)
@@ -336,7 +529,7 @@ class SettingsDialog(QDialog):
         btn_row.addStretch(1)
         form.addRow("", btn_row)
 
-        self._prov_status_label = QLabel("", tab)
+        self._prov_status_label = QLabel("", byok_page)
         self._prov_status_label.setObjectName("providerStatusLabel")
         self._prov_status_label.setWordWrap(True)
         self._prov_status_label.hide()
@@ -345,6 +538,14 @@ class SettingsDialog(QDialog):
         self._populate_prov_profile_combo(
             select_name=str(self._settings.get("active_provider_profile") or "")
         )
+        self._providers_stack.addWidget(byok_page)
+
+        # Page 1: Pro Account & Quota panel (raw API key inputs hidden in Pro mode)
+        account_page = self._build_account_tab()
+        self._providers_stack.addWidget(account_page)
+
+        self._providers_stack.setCurrentIndex(1 if current_mode == "pro" else 0)
+        outer.addWidget(self._providers_stack, stretch=1)
         return tab
 
     def _populate_prov_profile_combo(self, select_name: str = "") -> None:
@@ -1153,6 +1354,445 @@ class SettingsDialog(QDialog):
 
         return tab
 
+    def _is_signed_in(self) -> bool:
+        return bool(
+            self._token_store.get_jwt() or self._token_store.get_session_token()
+        )
+
+    def _effective_api_url(self) -> str:
+        return (
+            self._api_base_url_edit.text().strip()
+            or os.environ.get("API_BASE_URL")
+            or get_auth_pref(API_BASE_URL_KEY, "")
+            or MANAGED_API_BASE_URL
+        ).rstrip("/")
+
+    def _effective_auth_url(self) -> str:
+        return (
+            self._auth_base_url_edit.text().strip()
+            or os.environ.get("AUTH_BASE_URL")
+            or get_auth_pref(AUTH_BASE_URL_KEY, "")
+        ).rstrip("/")
+
+    def _effective_web_app_url(self) -> str:
+        return (
+            self._web_app_url_edit.text().strip()
+            or os.environ.get("WEB_APP_URL")
+            or get_auth_pref(WEB_APP_URL_KEY, "")
+            or DEFAULT_WEB_APP_URL
+        ).rstrip("/")
+
+    def _effective_login_url(self) -> str:
+        explicit = (
+            os.environ.get("LOGIN_URL")
+            or get_auth_pref(LOGIN_URL_KEY, "")
+        ).strip()
+        if explicit:
+            return explicit
+        return f"{self._effective_web_app_url()}/login"
+
+    def _on_tab_changed(self, index: int) -> None:
+        if (
+            index == 0
+            and self._selected_auth_mode() == "pro"
+            and self._is_signed_in()
+        ):
+            self._fetch_entitlements()
+
+    def _build_account_tab(self) -> QWidget:
+        tab = QWidget(self)
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(0, 6, 0, 0)
+        outer.setSpacing(10)
+
+        # Clean 3-state Account & Quota Card
+        card = QFrame(tab)
+        card.setObjectName("membershipCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(18, 16, 18, 16)
+        card_layout.setSpacing(10)
+
+        self._account_stack = QStackedWidget(card)
+
+        # State 0: Signed out
+        signed_out = QWidget(self._account_stack)
+        so_layout = QVBoxLayout(signed_out)
+        so_layout.setContentsMargins(0, 0, 0, 0)
+        so_layout.setSpacing(8)
+
+        so_title = QLabel("Pro Account (Managed)", signed_out)
+        so_title.setObjectName("cardTitle")
+        so_layout.addWidget(so_title)
+
+        so_pitch = QLabel(
+            "Sign in to use managed Auto-Answer without managing API keys.\n"
+            "Local STT stays on your device — only transcript text is sent.",
+            signed_out,
+        )
+        so_pitch.setObjectName("cardSubtitle")
+        so_pitch.setWordWrap(True)
+        so_layout.addWidget(so_pitch)
+
+        so_btns = QHBoxLayout()
+        so_btns.setSpacing(8)
+        self._signin_btn = QPushButton("Sign in with Browser", signed_out)
+        self._signin_btn.setObjectName("primaryActionBtn")
+        self._signin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._signin_btn.clicked.connect(self._on_sign_in_clicked)
+        so_btns.addWidget(self._signin_btn)
+
+        self._signin_cancel_btn = QPushButton("Cancel", signed_out)
+        self._signin_cancel_btn.setObjectName("toggleBtn")
+        self._signin_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._signin_cancel_btn.clicked.connect(self._on_cancel_sign_in)
+        self._signin_cancel_btn.hide()
+        so_btns.addWidget(self._signin_cancel_btn)
+        so_btns.addStretch(1)
+        so_layout.addLayout(so_btns)
+        so_layout.addStretch(1)
+        self._account_stack.addWidget(signed_out)
+
+        # State 1: Signed in (Free)
+        trial_page = QWidget(self._account_stack)
+        tr_layout = QVBoxLayout(trial_page)
+        tr_layout.setContentsMargins(0, 0, 0, 0)
+        tr_layout.setSpacing(8)
+
+        tr_hdr = QHBoxLayout()
+        tr_hdr.setSpacing(8)
+        self._trial_email_label = QLabel("Signed in", trial_page)
+        self._trial_email_label.setObjectName("cardTitle")
+        tr_hdr.addWidget(self._trial_email_label)
+        tr_hdr.addStretch(1)
+        trial_badge = QLabel("Free", trial_page)
+        trial_badge.setObjectName("trialBadge")
+        tr_hdr.addWidget(trial_badge)
+        tr_layout.addLayout(tr_hdr)
+
+        self._trial_quota_label = QLabel("Checking quota...", trial_page)
+        self._trial_quota_label.setObjectName("cardSubtitle")
+        tr_layout.addWidget(self._trial_quota_label)
+
+        self._trial_progress = QProgressBar(trial_page)
+        self._trial_progress.setObjectName("quotaProgress")
+        self._trial_progress.setTextVisible(False)
+        self._trial_progress.setFixedHeight(8)
+        self._trial_progress.setRange(0, 1)
+        self._trial_progress.setValue(0)
+        tr_layout.addWidget(self._trial_progress)
+
+        tr_btns = QHBoxLayout()
+        tr_btns.setSpacing(8)
+        upgrade_btn = QPushButton("Upgrade to Pro", trial_page)
+        upgrade_btn.setObjectName("primaryActionBtn")
+        upgrade_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        upgrade_btn.clicked.connect(self._on_upgrade_clicked)
+        tr_btns.addWidget(upgrade_btn)
+
+        refresh_trial_btn = QPushButton("Refresh", trial_page)
+        refresh_trial_btn.setObjectName("toggleBtn")
+        refresh_trial_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh_trial_btn.clicked.connect(self._fetch_entitlements)
+        tr_btns.addWidget(refresh_trial_btn)
+
+        tr_btns.addStretch(1)
+        signout_trial_btn = QPushButton("Sign out", trial_page)
+        signout_trial_btn.setObjectName("deleteProfileBtn")
+        signout_trial_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        signout_trial_btn.clicked.connect(self._on_sign_out_clicked)
+        tr_btns.addWidget(signout_trial_btn)
+        tr_layout.addLayout(tr_btns)
+        tr_layout.addStretch(1)
+        self._account_stack.addWidget(trial_page)
+
+        # State 2: Signed in (Pro)
+        pro_page = QWidget(self._account_stack)
+        pr_layout = QVBoxLayout(pro_page)
+        pr_layout.setContentsMargins(0, 0, 0, 0)
+        pr_layout.setSpacing(8)
+
+        pr_hdr = QHBoxLayout()
+        pr_hdr.setSpacing(8)
+        self._pro_email_label = QLabel("Signed in", pro_page)
+        self._pro_email_label.setObjectName("cardTitle")
+        pr_hdr.addWidget(self._pro_email_label)
+        pr_hdr.addStretch(1)
+        pro_badge = QLabel("Pro", pro_page)
+        pro_badge.setObjectName("proBadge")
+        pr_hdr.addWidget(pro_badge)
+        pr_layout.addLayout(pr_hdr)
+
+        self._pro_quota_label = QLabel("Checking quota...", pro_page)
+        self._pro_quota_label.setObjectName("cardSubtitle")
+        pr_layout.addWidget(self._pro_quota_label)
+
+        self._pro_progress = QProgressBar(pro_page)
+        self._pro_progress.setObjectName("quotaProgress")
+        self._pro_progress.setTextVisible(False)
+        self._pro_progress.setFixedHeight(8)
+        self._pro_progress.setRange(0, 1)
+        self._pro_progress.setValue(0)
+        pr_layout.addWidget(self._pro_progress)
+
+        self._pro_renew_label = QLabel("Renewal: Active", pro_page)
+        self._pro_renew_label.setObjectName("hintLabel")
+        pr_layout.addWidget(self._pro_renew_label)
+
+        pr_btns = QHBoxLayout()
+        pr_btns.setSpacing(8)
+        refresh_pro_btn = QPushButton("Refresh", pro_page)
+        refresh_pro_btn.setObjectName("toggleBtn")
+        refresh_pro_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh_pro_btn.clicked.connect(self._fetch_entitlements)
+        pr_btns.addWidget(refresh_pro_btn)
+
+        pr_btns.addStretch(1)
+        signout_pro_btn = QPushButton("Sign out", pro_page)
+        signout_pro_btn.setObjectName("deleteProfileBtn")
+        signout_pro_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        signout_pro_btn.clicked.connect(self._on_sign_out_clicked)
+        pr_btns.addWidget(signout_pro_btn)
+        pr_layout.addLayout(pr_btns)
+        pr_layout.addStretch(1)
+        self._account_stack.addWidget(pro_page)
+
+        card_layout.addWidget(self._account_stack)
+        outer.addWidget(card)
+
+        self._auth_status_label = QLabel("", tab)
+        self._auth_status_label.setObjectName("providerStatusLabel")
+        self._auth_status_label.setWordWrap(True)
+        self._auth_status_label.hide()
+        outer.addWidget(self._auth_status_label)
+
+        # Collapsible Advanced section (collapsed by default)
+        self._adv_toggle_btn = QPushButton("▸ Advanced", tab)
+        self._adv_toggle_btn.setObjectName("advToggleBtn")
+        self._adv_toggle_btn.setCheckable(True)
+        self._adv_toggle_btn.setChecked(False)
+        self._adv_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._adv_toggle_btn.toggled.connect(self._on_adv_toggled)
+        outer.addWidget(self._adv_toggle_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self._adv_panel = QWidget(tab)
+        adv_form = QFormLayout(self._adv_panel)
+        adv_form.setContentsMargins(6, 2, 6, 4)
+        adv_form.setSpacing(6)
+
+        default_api_url = (
+            os.environ.get("API_BASE_URL")
+            or get_auth_pref(API_BASE_URL_KEY, "")
+            or MANAGED_API_BASE_URL
+        )
+        self._api_base_url_edit = QLineEdit(default_api_url, self._adv_panel)
+        self._api_base_url_edit.setPlaceholderText(MANAGED_API_BASE_URL)
+        adv_form.addRow("API Base URL:", self._api_base_url_edit)
+
+        default_auth_url = (
+            os.environ.get("AUTH_BASE_URL")
+            or get_auth_pref(AUTH_BASE_URL_KEY, "")
+        )
+        self._auth_base_url_edit = QLineEdit(default_auth_url, self._adv_panel)
+        self._auth_base_url_edit.setPlaceholderText("Optional: Neon Auth URL for 401 refresh")
+        adv_form.addRow("Auth Base URL:", self._auth_base_url_edit)
+
+        default_web_app_url = (
+            os.environ.get("WEB_APP_URL")
+            or get_auth_pref(WEB_APP_URL_KEY, "")
+            or DEFAULT_WEB_APP_URL
+        )
+        self._web_app_url_edit = QLineEdit(default_web_app_url, self._adv_panel)
+        self._web_app_url_edit.setPlaceholderText(DEFAULT_WEB_APP_URL)
+        adv_form.addRow("Web App URL:", self._web_app_url_edit)
+
+        self._adv_panel.hide()
+        outer.addWidget(self._adv_panel)
+        outer.addStretch(1)
+
+        self._refresh_membership_card()
+        return tab
+
+    def _on_adv_toggled(self, checked: bool) -> None:
+        self._adv_panel.setVisible(checked)
+        self._adv_toggle_btn.setText(
+            "▾ Advanced" if checked else "▸ Advanced"
+        )
+
+    def _set_auth_status(self, message: str, state: str = "info") -> None:
+        if not message:
+            self._auth_status_label.hide()
+            return
+        self._auth_status_label.setText(message)
+        self._auth_status_label.setProperty("state", state)
+        self._auth_status_label.style().unpolish(self._auth_status_label)
+        self._auth_status_label.style().polish(self._auth_status_label)
+        self._auth_status_label.show()
+
+    def _refresh_membership_card(self) -> None:
+        if not self._is_signed_in():
+            self._account_stack.setCurrentIndex(0)
+            return
+
+        data = self._entitlements_cache
+        name = str(data.get("name") or "").strip()
+        email = str(data.get("email") or get_auth_pref(ACCOUNT_EMAIL_KEY, "") or "").strip()
+        if name and email and name.lower() != email.lower():
+            display_user = f"{name} ({email})"
+        else:
+            display_user = email or name or "Signed in"
+
+        plan_tier = str(data.get("plan_tier") or "free").strip().lower()
+        remaining, quota = compute_quota_counts(data)
+        if remaining is not None and quota is not None:
+            quota_text = f"{remaining} / {quota} Auto-Answers remaining"
+        elif remaining is not None:
+            quota_text = f"{remaining} Auto-Answers remaining"
+        else:
+            quota_text = "Checking quota..."
+
+        if plan_tier in {"pro", "paid", "team", "enterprise"}:
+            self._pro_email_label.setText(display_user)
+            self._pro_quota_label.setText(quota_text)
+            if quota is not None and remaining is not None:
+                self._pro_progress.setRange(0, max(1, quota))
+                self._pro_progress.setValue(min(remaining, max(1, quota)))
+            period_end = data.get("current_period_end")
+            self._pro_renew_label.setText(
+                f"Renews: {str(period_end)[:10]}" if period_end else "Renewal: Active"
+            )
+            self._account_stack.setCurrentIndex(2)
+        else:
+            self._trial_email_label.setText(display_user)
+            self._trial_quota_label.setText(quota_text)
+            if quota is not None and remaining is not None:
+                self._trial_progress.setRange(0, max(1, quota))
+                self._trial_progress.setValue(min(remaining, max(1, quota)))
+            self._account_stack.setCurrentIndex(1)
+
+    def _fetch_entitlements(self) -> None:
+        if not self._is_signed_in():
+            self._refresh_membership_card()
+            return
+        if self._entitlements_worker is not None and self._entitlements_worker.isRunning():
+            return
+
+        self._api_client.configure(
+            api_base_url=self._effective_api_url(),
+            auth_base_url=self._effective_auth_url(),
+        )
+        worker = EntitlementsWorker(self._api_client, parent=self)
+        worker.loaded.connect(self._on_entitlements_loaded)
+        worker.failed.connect(self._on_entitlements_failed)
+        worker.auth_expired.connect(self._on_entitlements_auth_expired)
+        self._entitlements_worker = worker
+        worker.start()
+
+    def _cleanup_entitlements_worker(self) -> None:
+        worker = self._entitlements_worker
+        self._entitlements_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_entitlements_loaded(self, data: dict[str, Any]) -> None:
+        self._cleanup_entitlements_worker()
+        self._entitlements_cache = dict(data)
+        email = str(data.get("email") or "").strip()
+        if email:
+            set_auth_pref(ACCOUNT_EMAIL_KEY, email)
+        upgrade_url = str(data.get("upgrade_url") or "").strip()
+        if upgrade_url:
+            self._upgrade_url = upgrade_url
+            set_auth_pref(UPGRADE_URL_KEY, upgrade_url)
+        self._set_auth_status("")
+        self._refresh_membership_card()
+        self.entitlements_updated.emit(self._entitlements_cache)
+
+    def _on_entitlements_failed(self, message: str) -> None:
+        self._cleanup_entitlements_worker()
+        self._set_auth_status(f"Could not refresh plan status: {message}", state="error")
+        self._refresh_membership_card()
+
+    def _on_entitlements_auth_expired(self, message: str) -> None:
+        self._cleanup_entitlements_worker()
+        self._entitlements_cache.clear()
+        self._set_auth_status("Session expired — please sign in again", state="error")
+        self._refresh_membership_card()
+        self.auth_changed.emit()
+
+    def _on_sign_in_clicked(self) -> None:
+        if self._browser_auth is not None and self._browser_auth.is_running:
+            return
+        login_url = self._effective_login_url()
+        try:
+            self._api_client.configure(
+                api_base_url=self._effective_api_url(),
+                auth_base_url=self._effective_auth_url(),
+            )
+            session = BrowserAuthSession(token_store=self._token_store, parent=self)
+            session.succeeded.connect(self._on_browser_auth_succeeded)
+            session.failed.connect(self._on_browser_auth_failed)
+            session.cancelled.connect(self._on_browser_auth_cancelled)
+            self._browser_auth = session
+            session.start(login_url=login_url, timeout_sec=180.0, open_browser=True)
+        except Exception as exc:
+            self._browser_auth = None
+            self._set_auth_status(f"Could not start browser sign-in: {exc}", state="error")
+            return
+
+        self._signin_btn.setEnabled(False)
+        self._signin_btn.setText("Waiting for browser sign-in...")
+        self._signin_cancel_btn.show()
+        self._set_auth_status("Waiting for browser sign-in...", state="info")
+
+    def _on_cancel_sign_in(self) -> None:
+        if self._browser_auth is not None:
+            self._browser_auth.cancel(emit_signal=True)
+
+    def _reset_signin_button(self) -> None:
+        self._signin_btn.setEnabled(True)
+        self._signin_btn.setText("Sign in with Browser")
+        self._signin_cancel_btn.hide()
+
+    def _on_browser_auth_succeeded(self, result: dict[str, Any]) -> None:
+        self._browser_auth = None
+        self._reset_signin_button()
+        self._set_auth_status("Signed in successfully.", state="ok")
+        self._refresh_membership_card()
+        self._fetch_entitlements()
+        self.auth_changed.emit()
+
+    def _on_browser_auth_failed(self, message: str) -> None:
+        self._browser_auth = None
+        self._reset_signin_button()
+        self._set_auth_status(message, state="error")
+
+    def _on_browser_auth_cancelled(self) -> None:
+        self._browser_auth = None
+        self._reset_signin_button()
+        self._set_auth_status("Sign-in cancelled.", state="info")
+
+    def _on_upgrade_clicked(self) -> None:
+        url = (
+            str(self._upgrade_url or "").strip()
+            or get_auth_pref(UPGRADE_URL_KEY, f"{self._effective_web_app_url()}/dashboard")
+        )
+        if url.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _on_sign_out_clicked(self) -> None:
+        if self._browser_auth is not None:
+            self._browser_auth.cancel(emit_signal=False)
+            self._browser_auth = None
+        self._token_store.clear_jwt()
+        self._token_store.clear_session_token()
+        set_auth_pref(ACCOUNT_EMAIL_KEY, "")
+        set_auth_mode("byok")
+        self._entitlements_cache.clear()
+        self._reset_signin_button()
+        self._set_auth_status("Signed out.", state="info")
+        self._refresh_membership_card()
+        self.auth_changed.emit()
+
     def _apply_styles(self) -> None:
         self.setStyleSheet(
             """
@@ -1309,6 +1949,74 @@ class SettingsDialog(QDialog):
             }
             QPushButton#saveBtn:hover {
                 background-color: #4C86F0;
+            }
+            QFrame#membershipCard {
+                background-color: #161B26;
+                border: 1px solid rgba(148, 163, 184, 48);
+                border-radius: 10px;
+            }
+            QLabel#cardTitle {
+                color: #F8FAFC;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QLabel#cardSubtitle {
+                color: #A7B3C8;
+                font-size: 12px;
+            }
+            QLabel#trialBadge {
+                background-color: rgba(59, 130, 246, 45);
+                color: #93C5FD;
+                border: 1px solid rgba(96, 165, 250, 120);
+                border-radius: 9px;
+                padding: 2px 9px;
+                font-size: 10px;
+                font-weight: 700;
+            }
+            QLabel#proBadge {
+                background-color: rgba(16, 185, 129, 45);
+                color: #6EE7B7;
+                border: 1px solid rgba(52, 211, 153, 130);
+                border-radius: 9px;
+                padding: 2px 9px;
+                font-size: 10px;
+                font-weight: 700;
+            }
+            QProgressBar#quotaProgress {
+                background-color: #252A36;
+                border: none;
+                border-radius: 4px;
+            }
+            QProgressBar#quotaProgress::chunk {
+                background-color: #3B76E0;
+                border-radius: 4px;
+            }
+            QPushButton#primaryActionBtn {
+                background-color: #3B76E0;
+                color: #FFFFFF;
+                border: none;
+                border-radius: 6px;
+                padding: 6px 16px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#primaryActionBtn:hover {
+                background-color: #4C86F0;
+            }
+            QPushButton#primaryActionBtn:disabled {
+                background-color: rgba(59, 118, 224, 120);
+                color: rgba(255, 255, 255, 180);
+            }
+            QPushButton#advToggleBtn {
+                background-color: transparent;
+                color: #8A93A5;
+                border: none;
+                padding: 2px 0px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton#advToggleBtn:hover {
+                color: #CBD5E1;
             }
             """
         )
@@ -1478,6 +2186,28 @@ class SettingsDialog(QDialog):
                     worker.wait(500)
             worker.deleteLater()
 
+        if self._browser_auth is not None:
+            self._browser_auth.cancel(emit_signal=False)
+            self._browser_auth = None
+
+        if self._entitlements_worker is not None:
+            worker = self._entitlements_worker
+            self._entitlements_worker = None
+            for sig, slot in (
+                (worker.loaded, self._on_entitlements_loaded),
+                (worker.failed, self._on_entitlements_failed),
+                (worker.auth_expired, self._on_entitlements_auth_expired),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except TypeError:
+                    pass
+            if worker.isRunning():
+                if not worker.wait(500):
+                    worker.terminate()
+                    worker.wait(500)
+            worker.deleteLater()
+
         for attr, slot in (
             ("_llm_test_worker", self._on_llm_test_finished),
             ("_stt_test_worker", self._on_stt_test_finished),
@@ -1503,11 +2233,18 @@ class SettingsDialog(QDialog):
     def _on_save(self) -> None:
         self._error_label.hide()
 
-        ok, msg = self._commit_prov_profile_editor()
-        if not ok:
-            self._show_error(msg, 0)
-            return
-        active_provider_profile = msg
+        selected_mode = self._selected_auth_mode()
+        if selected_mode == "byok":
+            ok, msg = self._commit_prov_profile_editor()
+            if not ok:
+                self._show_error(msg, 0)
+                return
+            active_provider_profile = msg
+        else:
+            active_provider_profile = (
+                self._prov_profile_combo.currentText().strip()
+                or str(self._settings.get("active_provider_profile") or "")
+            )
 
         ok, msg = self._commit_stt_profile_editor()
         if not ok:
@@ -1602,6 +2339,33 @@ class SettingsDialog(QDialog):
             if gkey in latest_settings:
                 new_settings[gkey] = latest_settings[gkey]
 
+        api_base_url = self._api_base_url_edit.text().strip()
+        if api_base_url and not api_base_url.startswith(("http://", "https://")):
+            self._show_error(
+                "API Base URL must start with http:// or https://.",
+                self._account_tab_index,
+            )
+            return
+        auth_base_url = self._auth_base_url_edit.text().strip()
+        if auth_base_url and not auth_base_url.startswith(("http://", "https://")):
+            self._show_error(
+                "Auth Base URL must start with http:// or https://.",
+                self._account_tab_index,
+            )
+            return
+        web_app_url = self._web_app_url_edit.text().strip()
+        if web_app_url and not web_app_url.startswith(("http://", "https://")):
+            self._show_error(
+                "Web App URL must start with http:// or https://.",
+                self._account_tab_index,
+            )
+            return
+
+        set_auth_mode(selected_mode)
+        set_auth_pref(API_BASE_URL_KEY, api_base_url or MANAGED_API_BASE_URL)
+        set_auth_pref(AUTH_BASE_URL_KEY, auth_base_url)
+        set_auth_pref(WEB_APP_URL_KEY, web_app_url or DEFAULT_WEB_APP_URL)
+
         try:
             save_profiles(self._working_profiles)
             merged_config = save_config(new_settings, new_secrets)
@@ -1610,6 +2374,7 @@ class SettingsDialog(QDialog):
             return
 
         self._stop_fetch_workers()
+        self.auth_changed.emit()
         self.settings_saved.emit(merged_config)
         self.accept()
 

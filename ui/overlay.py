@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import html
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from backend.api_client import (
+    APIClientError,
+    AuthRequiredError,
+    InterVAssistantClient,
+    QuotaExceededError,
+)
 from backend.audio_listener import AudioListenerWorker
 from backend.config_manager import (
     DEFAULT_FONT_SIZE,
@@ -49,8 +56,24 @@ from backend.history_manager import append_entry, create_session, format_capture
 from backend.hotkey_manager import HotkeyManager
 from backend.llm_client import LLMClientError, stream_chat, stream_vision_answer
 from backend.screen_capture import capture_full_screen, capture_region
+from backend.token_store import (
+    API_BASE_URL_KEY,
+    AUTH_BASE_URL_KEY,
+    UPGRADE_URL_KEY,
+    TokenStore,
+    get_auth_pref,
+    set_auth_mode,
+    set_auth_pref,
+)
 from ui.history_dialog import HistoryDialog
-from ui.settings_dialog import SettingsDialog
+from ui.quota_modal import (
+    MANAGED_API_BASE_URL,
+    compute_quota_counts,
+    format_mode_badge,
+    show_quota_exceeded_dialog,
+    show_reauth_required_dialog,
+)
+from ui.settings_dialog import EntitlementsWorker, SettingsDialog
 from ui.snip_overlay import SnipOverlay
 
 DEFAULT_VISION_PROMPT = (
@@ -65,6 +88,24 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
+
+AUTO_ANSWER_PREF_KEY = "ui/auto_answer_enabled"
+DEFAULT_AUTO_ANSWER_DELAY_MS = 2500
+MIN_AUTO_ANSWER_CHARS = 15
+MIN_AUTO_ANSWER_WORDS = 3
+
+
+def _parse_auto_answer_delay_ms(config: dict[str, Any]) -> int:
+    """Read and clamp ``stt.auto_answer_delay_ms`` from config, defaulting to 2500 ms."""
+    stt_cfg = config.get("stt")
+    raw = stt_cfg.get("auto_answer_delay_ms") if isinstance(stt_cfg, dict) else None
+    if raw is None:
+        return DEFAULT_AUTO_ANSWER_DELAY_MS
+    try:
+        delay = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_AUTO_ANSWER_DELAY_MS
+    return max(300, min(30000, delay))
 
 
 def apply_window_click_through(hwnd: int, enabled: bool) -> tuple[bool, str]:
@@ -177,6 +218,64 @@ class StreamWorker(QThread):
             self.stream_finished.emit("".join(collected))
 
 
+class ProAnswerWorker(QThread):
+    """Background worker that calls InterVAssistantClient.auto_answer in Pro mode."""
+
+    chunk_received = pyqtSignal(str)
+    stream_finished = pyqtSignal(str)
+    stream_failed = pyqtSignal(str)
+    auth_fallback_needed = pyqtSignal(str, str)  # (prompt, reason)
+    quota_blocked = pyqtSignal(dict)
+    usage_updated = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        api_client: InterVAssistantClient,
+        prompt: str,
+        model_hint: str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._api_client = api_client
+        self._prompt = prompt
+        self._model_hint = model_hint
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            result = self._api_client.auto_answer(
+                prompt=self._prompt,
+                model_hint=self._model_hint,
+            )
+        except QuotaExceededError as exc:
+            if not self._cancelled:
+                self.quota_blocked.emit(exc.quota_info)
+            return
+        except AuthRequiredError as exc:
+            if not self._cancelled:
+                self.auth_fallback_needed.emit(self._prompt, str(exc))
+            return
+        except APIClientError as exc:
+            if not self._cancelled:
+                self.stream_failed.emit(str(exc))
+            return
+        except Exception as exc:
+            if not self._cancelled:
+                self.stream_failed.emit(f"Unexpected error: {exc}")
+            return
+
+        if self._cancelled:
+            return
+        self.usage_updated.emit(dict(result))
+        answer = str(result.get("answer") or "")
+        if answer:
+            self.chunk_received.emit(answer)
+        self.stream_finished.emit(answer)
+
+
 class VisionStreamWorker(QThread):
     """Background worker that streams vision responses from stream_vision_answer."""
 
@@ -276,11 +375,20 @@ class OverlayWindow(QWidget):
         self._pending_chunks: list[str] = []
         self._current_session_id: str | None = None
         self._has_rendered_turns = False
+        self._auto_answer_enabled = get_auth_pref(
+            AUTO_ANSWER_PREF_KEY, "false"
+        ).lower() in {"1", "true", "yes", "on"}
+        self._auto_answer_delay_ms = _parse_auto_answer_delay_ms(config)
 
         self._init_window()
         self._build_ui()
         self._apply_styles()
         self._restore_window_geometry()
+
+        self._auto_answer_timer = QTimer(self)
+        self._auto_answer_timer.setSingleShot(True)
+        self._auto_answer_timer.setInterval(self._auto_answer_delay_ms)
+        self._auto_answer_timer.timeout.connect(self._on_auto_answer_timeout)
 
         self._geometry_save_timer = QTimer(self)
         self._geometry_save_timer.setSingleShot(True)
@@ -291,6 +399,29 @@ class OverlayWindow(QWidget):
         self._font_save_timer.setSingleShot(True)
         self._font_save_timer.setInterval(500)
         self._font_save_timer.timeout.connect(self._persist_font_size)
+
+        self._token_store = TokenStore()
+        self._reauth_dialog_open = False
+        self._pro_remaining: int | None = None
+        self._pro_quota: int | None = None
+        self._entitlements_worker: EntitlementsWorker | None = None
+        resolved_api_url = (
+            os.environ.get("API_BASE_URL")
+            or get_auth_pref(API_BASE_URL_KEY, "")
+            or MANAGED_API_BASE_URL
+        )
+        self._api_client = InterVAssistantClient(
+            token_store=self._token_store,
+            api_base_url=resolved_api_url,
+            byok_auto_answer_fn=self._run_local_byok_answer,
+            timeout_sec=max(15.0, self._timeout_sec),
+            parent=self,
+        )
+        self._api_client.reauth_required.connect(self._on_reauth_required)
+        self._api_client.quota_exceeded.connect(self._on_quota_exceeded)
+        self._refresh_mode_badge()
+        if self._has_pro_auth():
+            self._fetch_overlay_entitlements()
 
         self._hotkey_manager = HotkeyManager(parent=self)
         self._hotkey_manager.answer_last_triggered.connect(self.answer_last)
@@ -364,6 +495,12 @@ class OverlayWindow(QWidget):
         self._ghost_badge.setToolTip("Click-through mode active (Ctrl+Shift+G to toggle)")
         header_layout.addWidget(self._ghost_badge)
 
+        self._mode_badge = QLabel("BYOK", self._header)
+        self._mode_badge.setObjectName("modeBadge")
+        self._mode_badge.setProperty("mode", "byok")
+        self._mode_badge.setToolTip("Active Auto-Answer mode")
+        header_layout.addWidget(self._mode_badge)
+
         self._status_label = QLabel("Ready", self._header)
         self._status_label.setObjectName("statusLabel")
         header_layout.addWidget(self._status_label, stretch=1)
@@ -424,6 +561,16 @@ class OverlayWindow(QWidget):
         self._answer_last_btn.clicked.connect(self._on_answer_last)
         header_layout.addWidget(self._answer_last_btn)
 
+        self._auto_answer_btn = QPushButton("Auto", self._header)
+        self._auto_answer_btn.setObjectName("autoBtn")
+        self._auto_answer_btn.setCheckable(True)
+        self._auto_answer_btn.setChecked(self._auto_answer_enabled)
+        self._auto_answer_btn.setFixedHeight(28)
+        self._auto_answer_btn.setToolTip(self._auto_answer_tooltip())
+        self._auto_answer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._auto_answer_btn.toggled.connect(self._on_auto_answer_toggled)
+        header_layout.addWidget(self._auto_answer_btn)
+
         self._snap_btn = QPushButton("Snap", self._header)
         self._snap_btn.setObjectName("snapBtn")
         self._snap_btn.setFixedHeight(28)
@@ -465,7 +612,7 @@ class OverlayWindow(QWidget):
         self._settings_btn.setFixedSize(28, 28)
         self._settings_btn.setToolTip("Settings")
         self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._settings_btn.clicked.connect(self._open_settings)
+        self._settings_btn.clicked.connect(lambda: self._open_settings(initial_tab=0))
         header_layout.addWidget(self._settings_btn)
 
         self._close_btn = QPushButton("×", self._header)
@@ -584,6 +731,27 @@ class OverlayWindow(QWidget):
                 font-weight: 700;
                 letter-spacing: 0.5px;
             }}
+            QLabel#modeBadge {{
+                background-color: rgba(51, 65, 85, 210);
+                color: #CBD5E1;
+                border: 1px solid rgba(148, 163, 184, 90);
+                border-radius: 6px;
+                padding: 1px 6px;
+                font-family: "Segoe UI", system-ui, sans-serif;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 0.3px;
+            }}
+            QLabel#modeBadge[mode="pro"] {{
+                background-color: rgba(13, 148, 136, 215);
+                color: #F8FAFC;
+                border: 1px solid rgba(94, 234, 212, 165);
+            }}
+            QLabel#modeBadge[mode="warn"] {{
+                background-color: rgba(180, 83, 9, 220);
+                color: #FEF3C7;
+                border: 1px solid rgba(251, 191, 36, 165);
+            }}
             QLabel#statusLabel {{
                 color: #CBD5E1;
                 font-family: "Segoe UI", system-ui, sans-serif;
@@ -615,7 +783,7 @@ class OverlayWindow(QWidget):
                 selection-background-color: #2563EB;
                 border: 1px solid rgba(148, 163, 184, 90);
             }}
-            QPushButton#listenBtn, QPushButton#answerIconBtn, QPushButton#snapBtn, QPushButton#iconBtn, QPushButton#ghostBtn, QPushButton#closeBtn {{
+            QPushButton#listenBtn, QPushButton#answerIconBtn, QPushButton#autoBtn, QPushButton#snapBtn, QPushButton#iconBtn, QPushButton#ghostBtn, QPushButton#closeBtn {{
                 background-color: rgba(30, 41, 59, {control_alpha});
                 color: #E2E8F0;
                 border: 1px solid rgba(148, 163, 184, 58);
@@ -623,6 +791,22 @@ class OverlayWindow(QWidget):
                 padding: 0px;
                 font-size: 13px;
                 font-weight: 600;
+            }}
+            QPushButton#autoBtn {{
+                padding: 0px 8px;
+                font-family: "Segoe UI", system-ui, sans-serif;
+                font-size: 10px;
+                font-weight: 700;
+            }}
+            QPushButton#autoBtn:hover {{
+                background-color: rgba(15, 118, 110, 210);
+                color: #FFFFFF;
+                border: 1px solid rgba(94, 234, 212, 160);
+            }}
+            QPushButton#autoBtn:checked {{
+                background-color: rgba(13, 148, 136, 225);
+                color: #FFFFFF;
+                border: 1px solid rgba(94, 234, 212, 195);
             }}
             QPushButton#snapBtn {{
                 padding: 0px 8px;
@@ -839,6 +1023,7 @@ class OverlayWindow(QWidget):
                 "language": scfg.get("language", "en"),
             },
             "max_transcript_lines": max_lines,
+            "auto_answer_delay_ms": self._auto_answer_delay_ms,
         }
         try:
             update_settings_fields({"active_stt_profile": name})
@@ -934,10 +1119,122 @@ class OverlayWindow(QWidget):
         profile = str(session.get("profile") or "")
         self._status_label.setText(f"Loaded {len(entries)} ({profile})" if profile else f"Loaded {len(entries)}")
 
-    def _open_settings(self) -> None:
-        dialog = SettingsDialog(base_dir=self._base_dir, parent=self)
+    def _open_settings(
+        self,
+        initial_tab: int = 0,
+        open_account_panel: bool = False,
+    ) -> None:
+        dialog = SettingsDialog(
+            base_dir=self._base_dir,
+            parent=self,
+            token_store=self._token_store,
+            api_client=self._api_client,
+            initial_tab=initial_tab,
+            open_account_panel=open_account_panel,
+        )
         dialog.settings_saved.connect(self._on_settings_saved)
+        dialog.auth_changed.connect(self._on_auth_changed)
+        dialog.entitlements_updated.connect(self._on_overlay_entitlements_loaded)
         dialog.exec()
+
+    def _refresh_mode_badge(self) -> None:
+        if not hasattr(self, "_mode_badge"):
+            return
+        mode = self._token_store.get_mode()
+        signed_in = self._has_pro_auth()
+        text = format_mode_badge(mode, remaining=self._pro_remaining, signed_in=signed_in)
+        self._mode_badge.setText(text)
+        if mode != "pro":
+            state = "byok"
+            tip = "BYOK (Local Keys) — requests go directly via llm_client.py"
+        elif not signed_in or (self._pro_remaining is not None and self._pro_remaining <= 0):
+            state = "warn"
+            tip = (
+                "Pro Account — Quota reached — Upgrade or switch to BYOK"
+                if signed_in
+                else "Pro Account — sign in required"
+            )
+        else:
+            state = "pro"
+            tip = f"Pro Account (Managed) — {self._api_client.api_base_url}"
+        self._mode_badge.setProperty("mode", state)
+        self._mode_badge.setToolTip(tip)
+        self._mode_badge.style().unpolish(self._mode_badge)
+        self._mode_badge.style().polish(self._mode_badge)
+
+    def _fetch_overlay_entitlements(self) -> None:
+        if not self._has_pro_auth():
+            self._pro_remaining = None
+            self._pro_quota = None
+            self._refresh_mode_badge()
+            return
+        if self._entitlements_worker is not None and self._entitlements_worker.isRunning():
+            return
+        worker = EntitlementsWorker(self._api_client, parent=self)
+        worker.loaded.connect(self._on_overlay_entitlements_loaded)
+        worker.failed.connect(self._on_overlay_entitlements_failed)
+        worker.auth_expired.connect(self._on_overlay_entitlements_auth_expired)
+        self._entitlements_worker = worker
+        worker.start()
+
+    def _cleanup_overlay_entitlements_worker(self) -> None:
+        worker = self._entitlements_worker
+        self._entitlements_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_overlay_entitlements_loaded(self, data: dict[str, Any]) -> None:
+        self._cleanup_overlay_entitlements_worker()
+        remaining, quota = compute_quota_counts(data)
+        self._pro_remaining = remaining
+        self._pro_quota = quota
+        self._refresh_mode_badge()
+
+    def _on_overlay_entitlements_failed(self, _message: str) -> None:
+        self._cleanup_overlay_entitlements_worker()
+        self._refresh_mode_badge()
+
+    def _on_overlay_entitlements_auth_expired(self, message: str) -> None:
+        self._cleanup_overlay_entitlements_worker()
+        self._pro_remaining = None
+        self._pro_quota = None
+        self._refresh_mode_badge()
+        self._on_reauth_required(message or "Session expired — please sign in again")
+
+    def _on_pro_usage_updated(self, result: dict[str, Any]) -> None:
+        remaining = result.get("remaining")
+        if remaining is not None:
+            try:
+                self._pro_remaining = max(0, int(remaining))
+            except (TypeError, ValueError):
+                pass
+        elif self._pro_remaining is not None and self._pro_remaining > 0:
+            self._pro_remaining -= 1
+        self._refresh_mode_badge()
+
+    def _on_auth_changed(self) -> None:
+        resolved_api_url = (
+            get_auth_pref(API_BASE_URL_KEY, "")
+            or os.environ.get("API_BASE_URL")
+            or MANAGED_API_BASE_URL
+        )
+        self._api_client.configure(
+            api_base_url=resolved_api_url,
+            auth_base_url=get_auth_pref(AUTH_BASE_URL_KEY, ""),
+            timeout_sec=max(15.0, self._timeout_sec),
+        )
+        if not self._has_pro_auth():
+            self._pro_remaining = None
+            self._pro_quota = None
+            if self._auto_answer_enabled:
+                self._set_auto_answer_enabled(False, persist=True)
+            self._status_label.setText(
+                "BYOK" if self._token_store.get_mode() != "pro" else "Sign in required"
+            )
+        else:
+            self._status_label.setText("Signed in (Pro)")
+            self._fetch_overlay_entitlements()
+        self._refresh_mode_badge()
 
     def _on_settings_saved(self, new_config: dict[str, Any]) -> None:
         old_stt = self._config.get("stt")
@@ -955,6 +1252,15 @@ class OverlayWindow(QWidget):
             new_config.get("profiles") or load_profiles(repo_profiles_dir=self._base_dir / "profiles")
         )
         self._timeout_sec = float(new_config.get("timeout_sec", 12))
+        self._api_client.configure(
+            api_base_url=(
+                get_auth_pref(API_BASE_URL_KEY, "")
+                or os.environ.get("API_BASE_URL")
+                or MANAGED_API_BASE_URL
+            ),
+            auth_base_url=get_auth_pref(AUTH_BASE_URL_KEY, ""),
+            timeout_sec=max(15.0, self._timeout_sec),
+        )
         self._stealth_mode = bool(new_config.get("stealth_mode", True))
         self._opacity = max(0.0, min(1.0, float(new_config.get("opacity", DEFAULT_OPACITY))))
         new_font_size = max(
@@ -1026,6 +1332,9 @@ class OverlayWindow(QWidget):
 
         # Restart listener gracefully if currently active and STT settings changed.
         new_stt = new_config.get("stt")
+        self._auto_answer_delay_ms = _parse_auto_answer_delay_ms(new_config)
+        self._auto_answer_timer.setInterval(self._auto_answer_delay_ms)
+        self._auto_answer_btn.setToolTip(self._auto_answer_tooltip())
         if (
             self._listener is not None
             and self._listener.isRunning()
@@ -1039,11 +1348,93 @@ class OverlayWindow(QWidget):
 
         if sys.platform == "win32" and self._stealth_mode != old_stealth:
             self._status_label.setText("Stealth ON" if self._stealth_mode else "Stealth OFF")
+        elif self._has_pro_auth():
+            self._status_label.setText("Settings saved (Pro)")
+        elif self._token_store.get_mode() == "pro":
+            self._status_label.setText("Settings saved (Sign in required)")
         else:
             self._status_label.setText("Settings saved")
 
+    def _has_pro_auth(self) -> bool:
+        """Return True when Pro mode is active and a JWT or refresh session token exists."""
+        if self._token_store.get_mode() != "pro":
+            return False
+        try:
+            return bool(self._token_store.get_jwt() or self._token_store.get_session_token())
+        except Exception as exc:
+            print(f"[copilot-lite] Failed to read Pro auth tokens: {exc}", file=sys.stderr)
+            return False
+
+    def _set_auto_answer_enabled(self, enabled: bool, persist: bool = True) -> None:
+        self._auto_answer_enabled = bool(enabled)
+        self._auto_answer_btn.blockSignals(True)
+        self._auto_answer_btn.setChecked(self._auto_answer_enabled)
+        self._auto_answer_btn.blockSignals(False)
+        self._auto_answer_btn.setToolTip(self._auto_answer_tooltip())
+        if not self._auto_answer_enabled:
+            self._auto_answer_timer.stop()
+        if persist:
+            set_auth_pref(
+                AUTO_ANSWER_PREF_KEY,
+                "true" if self._auto_answer_enabled else "false",
+            )
+
+    def _auto_answer_tooltip(self) -> str:
+        delay_s = self._auto_answer_delay_ms / 1000.0
+        state = "ON" if self._auto_answer_enabled else "OFF"
+        return (
+            f"Auto-Answer on silence ({state}, {delay_s:g}s pause). "
+            "Requires Pro / Free Trial sign-in. "
+            "Set stt.auto_answer_delay_ms in settings.json to customize."
+        )
+
+    def _on_auto_answer_toggled(self, checked: bool) -> None:
+        if checked and not self._has_pro_auth():
+            self._set_auto_answer_enabled(False, persist=True)
+            self._status_label.setText("Sign in to enable Auto")
+            self._open_settings(open_account_panel=True)
+            return
+        if checked and self._pro_remaining is not None and self._pro_remaining <= 0:
+            self._set_auto_answer_enabled(False, persist=True)
+            self._status_label.setText("Quota reached — Upgrade or switch to BYOK")
+            self._refresh_mode_badge()
+            return
+        self._set_auto_answer_enabled(bool(checked), persist=True)
+        if not self._auto_answer_enabled:
+            self._status_label.setText("Auto-Answer OFF")
+        else:
+            delay_s = self._auto_answer_delay_ms / 1000.0
+            self._status_label.setText(f"Auto-Answer ON ({delay_s:g}s)")
+
+    def _is_worker_busy(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def _schedule_auto_answer(self) -> None:
+        if not self._auto_answer_enabled:
+            return
+        if self._listener is None or not self._listener.isRunning():
+            return
+        if self._is_worker_busy():
+            return
+        self._auto_answer_timer.start(self._auto_answer_delay_ms)
+
+    def _on_auto_answer_timeout(self) -> None:
+        if not self._auto_answer_enabled:
+            return
+        if self._listener is None or not self._listener.isRunning():
+            return
+        if self._is_worker_busy():
+            return
+        transcript = " ".join(self._transcript_lines).strip()
+        if not transcript:
+            return
+        if len(transcript) < MIN_AUTO_ANSWER_CHARS and len(transcript.split()) < MIN_AUTO_ANSWER_WORDS:
+            return
+        self.answer_last()
+
     def _on_toggle_listen(self) -> None:
         if self._listener is not None and self._listener.isRunning():
+            self._auto_answer_timer.stop()
             self._restart_listener_on_stop = False
             self._listen_btn.setEnabled(False)
             self._status_label.setText("Stopping...")
@@ -1075,16 +1466,24 @@ class OverlayWindow(QWidget):
     def _on_interim_transcript(self, text: str) -> None:
         if text:
             self._transcript_label.setText(f"… {text}")
+            if (
+                self._auto_answer_enabled
+                and self._auto_answer_timer.isActive()
+                and not self._is_worker_busy()
+            ):
+                self._auto_answer_timer.start(self._auto_answer_delay_ms)
 
     def _on_final_transcript(self, sentence: str) -> None:
         if sentence:
             self._transcript_label.setText(sentence)
+            self._schedule_auto_answer()
 
     def _on_transcript_updated(self, lines: list[Any]) -> None:
         self._transcript_lines = [str(line) for line in lines if str(line).strip()]
         self._transcript_label.setToolTip("\n".join(self._transcript_lines))
         if self._transcript_lines:
             self._transcript_label.setText(self._transcript_lines[-1])
+            self._schedule_auto_answer()
 
     def _on_listener_status(self, status: str) -> None:
         self._status_label.setText(status)
@@ -1095,6 +1494,7 @@ class OverlayWindow(QWidget):
         self._transcript_label.setText(f"[STT] {message}")
 
     def _on_listening_stopped(self) -> None:
+        self._auto_answer_timer.stop()
         if self._listener is not None:
             listener = self._listener
             self._listener = None
@@ -1109,6 +1509,7 @@ class OverlayWindow(QWidget):
             self._transcript_label.setText("Transcript: idle")
 
     def _stop_listener(self, wait_ms: int = 2000) -> None:
+        self._auto_answer_timer.stop()
         if self._listener is not None:
             listener = self._listener
             self._listener = None
@@ -1363,24 +1764,123 @@ class OverlayWindow(QWidget):
                     return
             worker.deleteLater()
 
-    def _start_llm_request(self, user_prompt: str) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            return
-
-        prompt = user_prompt.strip()
-        if not prompt:
-            return
-
+    def _run_local_byok_answer(
+        self,
+        prompt: str,
+        model_hint: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute the existing local BYOK provider (e.g. Groq) via stream_chat."""
         provider_name = self._provider_combo.currentText().strip()
-        provider_cfg = self._provider_profiles.get(provider_name) or self._providers.get(provider_name)
+        provider_cfg = dict(
+            self._provider_profiles.get(provider_name)
+            or self._providers.get(provider_name)
+            or {}
+        )
         if not provider_cfg:
-            self._append_turn_header(prompt, is_error=True)
-            err_msg = f"[Error] Unknown LLM profile: {provider_name!r}"
-            self._append_stream_text(err_msg, is_error=True)
-            self._record_session_entry(prompt, err_msg, "error", provider_name)
-            self._status_label.setText("Error")
-            return
+            raise LLMClientError(f"Unknown local LLM profile: {provider_name!r}")
+        if model_hint and not provider_cfg.get("model"):
+            provider_cfg["model"] = model_hint
+        system_prompt = self._load_active_profile()
+        chunks = list(
+            stream_chat(
+                provider_cfg=provider_cfg,
+                system_prompt=system_prompt,
+                user_prompt=prompt,
+                timeout_sec=self._timeout_sec,
+            )
+        )
+        return {
+            "answer": "".join(chunks),
+            "model": str(provider_cfg.get("model") or provider_name),
+        }
 
+    def _has_local_byok_key(self, provider_cfg: dict[str, Any] | None) -> bool:
+        if not provider_cfg:
+            return False
+        api_key = str(provider_cfg.get("api_key") or "").strip()
+        if api_key and api_key not in {"YOUR_GEMINI_API_KEY", "YOUR_GROQ_API_KEY", "YOUR_CUSTOM_API_KEY", "YOUR_API_KEY"}:
+            return True
+        return False
+
+    def _on_reauth_required(self, reason: str) -> None:
+        if self._auto_answer_enabled:
+            self._set_auto_answer_enabled(False, persist=True)
+        self._pro_remaining = None
+        self._refresh_mode_badge()
+        self._status_label.setText("Session expired — please sign in again")
+        print(f"[copilot-lite] Pro auth required: {reason}", file=sys.stderr)
+        if self._reauth_dialog_open:
+            return
+        self._reauth_dialog_open = True
+        try:
+            action = show_reauth_required_dialog(
+                self, "Session expired — please sign in again"
+            )
+            if action == "switch_to_byok":
+                set_auth_mode("byok")
+                self._status_label.setText("Switched to BYOK")
+                self._refresh_mode_badge()
+            elif action == "open_settings":
+                self._open_settings(open_account_panel=True)
+        except Exception as exc:
+            print(f"[copilot-lite] Failed to display re-auth dialog: {exc}", file=sys.stderr)
+        finally:
+            self._reauth_dialog_open = False
+
+    def _on_quota_exceeded(self, quota_info: dict[str, Any]) -> None:
+        if self._auto_answer_enabled:
+            self._set_auto_answer_enabled(False, persist=True)
+        self._pro_remaining = 0
+        self._refresh_mode_badge()
+        upgrade_url = get_auth_pref(
+            UPGRADE_URL_KEY,
+            f"{self._api_client.api_base_url}/billing",
+        )
+        action = show_quota_exceeded_dialog(self, quota_info, upgrade_url=upgrade_url)
+        if action == "switch_to_byok":
+            set_auth_mode("byok")
+            self._status_label.setText("Switched to BYOK")
+            self._refresh_mode_badge()
+        else:
+            self._status_label.setText("Quota reached — Upgrade or switch to BYOK")
+
+    def _on_pro_quota_blocked(self, quota_info: dict[str, Any]) -> None:
+        self._auto_answer_timer.stop()
+        if self._auto_answer_enabled:
+            self._set_auto_answer_enabled(False, persist=True)
+        self._pro_remaining = 0
+        self._refresh_mode_badge()
+        prompt = self._pending_prompt
+        self._pending_prompt = None
+        self._pending_chunks.clear()
+        self._set_busy(False)
+        self._status_label.setText("Quota reached — Upgrade or switch to BYOK")
+        msg = "Quota reached — Upgrade or switch to BYOK"
+        self._append_stream_text(msg, is_error=True)
+        if prompt is not None:
+            self._record_session_entry(prompt, msg, "error", "pro")
+        self._cleanup_worker()
+
+    def _on_pro_auth_fallback(self, prompt: str, reason: str) -> None:
+        self._auto_answer_timer.stop()
+        self._pending_prompt = None
+        self._pending_chunks.clear()
+        self._set_busy(False)
+        self._cleanup_worker()
+
+        if self._auto_answer_enabled:
+            self._set_auto_answer_enabled(False, persist=True)
+        self._status_label.setText("Session expired — please sign in again")
+        err_msg = "Session expired — please sign in again"
+        self._append_stream_text(err_msg, is_error=True)
+        self._record_session_entry(prompt, err_msg, "error", "pro")
+
+    def _start_byok_request(
+        self,
+        prompt: str,
+        provider_name: str,
+        provider_cfg: dict[str, Any],
+    ) -> None:
         try:
             system_prompt = self._load_active_profile()
         except (OSError, LLMClientError) as exc:
@@ -1410,6 +1910,100 @@ class OverlayWindow(QWidget):
         worker.stream_failed.connect(self._on_stream_failed)
         self._worker = worker
         worker.start()
+
+    def _start_llm_request(self, user_prompt: str) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+
+        prompt = user_prompt.strip()
+        if not prompt:
+            return
+
+        provider_name = self._provider_combo.currentText().strip()
+        provider_cfg = self._provider_profiles.get(provider_name) or self._providers.get(provider_name)
+
+        # Optional Pro / Account mode when explicitly enabled.
+        if self._token_store.get_mode() == "pro":
+            try:
+                has_token = bool(
+                    self._token_store.get_jwt() or self._token_store.get_session_token()
+                )
+            except Exception as exc:
+                err_msg = f"[Pro Error] Could not read tokens from TokenStore: {exc}"
+                print(f"[copilot-lite] {err_msg}", file=sys.stderr)
+                self._status_label.setText("Pro token error")
+                return
+
+            if not has_token:
+                if self._auto_answer_enabled:
+                    self._set_auto_answer_enabled(False, persist=True)
+                self._status_label.setText("Session expired — please sign in again")
+                self._refresh_mode_badge()
+                self._open_settings(open_account_panel=True)
+                return
+
+            if self._pro_remaining is not None and self._pro_remaining <= 0:
+                if self._auto_answer_enabled:
+                    self._set_auto_answer_enabled(False, persist=True)
+                msg = "Quota reached — Upgrade or switch to BYOK"
+                self._status_label.setText(msg)
+                self._append_turn_header(prompt, is_error=True)
+                self._append_stream_text(msg, is_error=True)
+                self._record_session_entry(prompt, msg, "error", "pro")
+                self._refresh_mode_badge()
+                return
+
+            try:
+                self._auto_answer_timer.stop()
+                model_hint = str((provider_cfg or {}).get("model") or "") or None
+                self._append_turn_header(prompt)
+                self._pending_prompt = prompt
+                self._pending_chunks = []
+                self._set_busy(True)
+                self._status_label.setText("Streaming (Pro)...")
+                print(
+                    f"[copilot-lite] Dispatching ProAnswerWorker -> "
+                    f"{self._api_client.api_base_url}/v1/ai/auto-answer",
+                    file=sys.stderr,
+                )
+
+                worker = ProAnswerWorker(
+                    api_client=self._api_client,
+                    prompt=prompt,
+                    model_hint=model_hint,
+                    parent=self,
+                )
+                worker.chunk_received.connect(self._on_chunk)
+                worker.stream_finished.connect(self._on_stream_finished)
+                worker.stream_failed.connect(self._on_stream_failed)
+                worker.auth_fallback_needed.connect(self._on_pro_auth_fallback)
+                worker.quota_blocked.connect(self._on_pro_quota_blocked)
+                worker.usage_updated.connect(self._on_pro_usage_updated)
+                self._worker = worker
+                worker.start()
+                return
+            except Exception as exc:
+                self._pending_prompt = None
+                self._pending_chunks.clear()
+                self._set_busy(False)
+                self._cleanup_worker()
+                err_msg = f"[Pro Error] Failed to start ProAnswerWorker: {exc}"
+                print(f"[copilot-lite] {err_msg}", file=sys.stderr)
+                self._append_stream_text(err_msg, is_error=True)
+                self._record_session_entry(prompt, err_msg, "error", "pro")
+                self._status_label.setText("Pro dispatch error")
+                return
+
+        # Default BYOK flow — completely untouched.
+        if not provider_cfg:
+            self._append_turn_header(prompt, is_error=True)
+            err_msg = f"[Error] Unknown LLM profile: {provider_name!r}"
+            self._append_stream_text(err_msg, is_error=True)
+            self._record_session_entry(prompt, err_msg, "error", provider_name)
+            self._status_label.setText("Error")
+            return
+
+        self._start_byok_request(prompt, provider_name, provider_cfg)
 
     def _restore_after_capture(self) -> None:
         """Restore visibility, stealth exclusion, opacity, and Ghost state after capture."""
@@ -1561,6 +2155,7 @@ class OverlayWindow(QWidget):
 
     def answer_last(self) -> None:
         """Capture and immediately flush the rolling transcript buffer into the LLM."""
+        self._auto_answer_timer.stop()
         if self._worker is not None and self._worker.isRunning():
             self._status_label.setText("Busy streaming...")
             return
@@ -1594,6 +2189,7 @@ class OverlayWindow(QWidget):
         self._append_stream_text(chunk)
 
     def _on_stream_finished(self, full_response: str) -> None:
+        self._auto_answer_timer.stop()
         prompt = self._pending_prompt
         provider_name = self._provider_combo.currentText().strip()
         self._pending_prompt = None
@@ -1605,6 +2201,7 @@ class OverlayWindow(QWidget):
         self._cleanup_worker()
 
     def _on_stream_failed(self, error_message: str) -> None:
+        self._auto_answer_timer.stop()
         prompt = self._pending_prompt
         partial = "".join(self._pending_chunks).strip()
         provider_name = self._provider_combo.currentText().strip()
@@ -1629,6 +2226,7 @@ class OverlayWindow(QWidget):
 
     def _on_clear(self) -> None:
         """Visual reset that starts a fresh session while preserving prior Q&As in History."""
+        self._auto_answer_timer.stop()
         self._stop_worker()
         self._pending_prompt = None
         self._pending_chunks.clear()
@@ -1648,6 +2246,7 @@ class OverlayWindow(QWidget):
         self._input.setFocus()
 
     def closeEvent(self, event: Any) -> None:
+        self._auto_answer_timer.stop()
         self._restart_listener_on_stop = False
         if self._snip_overlay is not None:
             snip = self._snip_overlay
@@ -1661,4 +2260,12 @@ class OverlayWindow(QWidget):
         self._hotkey_manager.stop()
         self._stop_listener(wait_ms=2000)
         self._stop_worker(wait_ms=500, force_on_timeout=True)
+        if self._entitlements_worker is not None:
+            ew = self._entitlements_worker
+            self._entitlements_worker = None
+            if ew.isRunning():
+                if not ew.wait(500):
+                    ew.terminate()
+                    ew.wait(300)
+            ew.deleteLater()
         super().closeEvent(event)
